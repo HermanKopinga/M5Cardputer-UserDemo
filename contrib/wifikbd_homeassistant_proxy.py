@@ -18,6 +18,9 @@ EXAMPLE
   Right now, 'b' and 'c' are implemented (blinds and chill-blinds). They take
   0..9 as argument, where 9 is 100% closed, 4 is 50% and 0 is 0% closed.
 
+  Added dec-2026: single character support. g-z are accepted as single 
+  characters that trigger wifikey_[g-z] event_types in Home assistant.
+
 SECURITY
 
   There is 0 security here. But the commands that it can execute are limited.
@@ -56,6 +59,8 @@ class CardputerLink:
         """Removes keypress sequences older than EXPIRY_TIME"""
         now = time.time()
         for ip in list(self.buffer.keys()):
+            if not self.buffer.get(ip):
+                continue                       # <-- skip empties, no IndexError
             # Truncate always.
             self.buffer[ip] = self.buffer[ip][-32:]  # max 32 entries
             # Check the last entry (latest timestamp).
@@ -67,6 +72,12 @@ class CardputerLink:
         if source_ip not in self.buffer:
             self.buffer[source_ip] = []
 
+        # Single key, nothing buffered → fire it directly as a trigger.
+        # Leave hex alone. Arbritrary, keeps protocol backwards compatible.
+        if not self.buffer[source_ip] and key_name not in '0123456789abcdef':
+            asyncio.create_task(self.process_command([key_name], source_ip))
+            return
+
         self.buffer[source_ip].append((key_name, time.time()))
 
         # One of 0..9 ends a sequence.
@@ -77,10 +88,18 @@ class CardputerLink:
             del self.buffer[source_ip]
 
     async def process_command(self, sequence, addr):
+        print(f"[I] Processing {sequence} from {addr}")
+
+        # Single-key passthrough → fire a generic HA event.
+        if len(sequence) == 1:
+            trigger_name = f"wifikey_{sequence[0]}"
+            print(f"[I] Firing trigger {trigger_name} from {addr}")
+            await self.fire_ha_trigger(trigger_name)
+            return
+
         if len(sequence) < 2:
             return
 
-        print(f"[I] Processing {sequence} from {addr}")
         device_letter = sequence[-2]    # 'a' or 'z' or 'del' or ...
         digit = int(sequence[-1])       # '0' or '1' or ...
 
@@ -108,6 +127,25 @@ class CardputerLink:
             # Clean up the task map when done.
             task.add_done_callback(
                 lambda t: self.active_tasks.pop(entity_id, None))
+    
+    async def fire_ha_trigger(self, trigger_name):
+        headers = {
+            "Authorization": f"Bearer {HOMEASSISTANT_TOKEN}",
+            "Content-Type": "application/json",
+        }
+
+        async with httpx.AsyncClient() as client:
+            try:
+                resp = await client.post(
+                    f"{HOMEASSISTANT_API_URL}/events/{trigger_name}",
+                    json={"source": "cardputer_udp"},
+                    headers=headers)
+                resp.raise_for_status()
+                print(
+                    f"[I] Trigger {trigger_name} fired, "
+                    f"status {resp.status_code}")
+            except Exception as e:
+                print(f"[!] Error firing trigger {trigger_name}: {e}")
 
     async def call_ha_blinds(self, entity_id, target_pos):
         headers = {
